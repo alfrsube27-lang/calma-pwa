@@ -23,66 +23,96 @@ Uso:
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+# SDK oficial de Anthropic. Si no está instalado, el servidor funciona
+# igual: sirve la app y /api/chat responde "sin-sdk". La app se queda
+# con su clasificador local, que es lo que hace de todos modos cuando
+# no hay internet.
+try:
+    import anthropic
+except ImportError:
+    anthropic = None
 
 RAIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "publico")
 
 # El mismo modelo que usará el Worker cuando despliegues. Cambiarlo aquí
-# y allá es lo único que hace falta para probar otro.
+# y en mente.js es lo único que hace falta para probar otro.
 #   claude-haiku-5-5   $0.10 / $0.50 por millón de tokens  (el barato)
 #   claude-sonnet-5-5  $2.00 / $10.00                      (más listo)
 MODELO = os.environ.get("CALMA_MODELO", "claude-haiku-5-5")
 
-API_URL = "https://api.anthropic.com/v1/messages"
-VERSION_API = "2023-06-01"
-
 # Cuánto esperamos a la API antes de rendirnos y usar lo local
 ESPERA = 25
 
+_cliente = None
 
-def clave():
-    return (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+
+def cliente():
+    """
+    El cliente del SDK, creado una sola vez.
+
+    No se le pasa ninguna clave: el SDK la busca solo, en este orden —
+    ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, o la sesión de `ant auth
+    login`. Así la clave nunca aparece en el código.
+    """
+    global _cliente
+    if _cliente is None and anthropic is not None:
+        _cliente = anthropic.Anthropic(timeout=ESPERA, max_retries=1)
+    return _cliente
+
+
+def hay_credencial():
+    if anthropic is None:
+        return False
+    if (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
+        return True
+    if (os.environ.get("ANTHROPIC_AUTH_TOKEN") or "").strip():
+        return True
+    # Sesión de `ant auth login`, que el SDK lee de ~/.config/anthropic
+    return os.path.isdir(os.path.expanduser("~/.config/anthropic"))
 
 
 def llamar_api(cuerpo):
     """
-    Manda la petición a la API y devuelve (estado, datos).
+    Manda la petición y devuelve (estado, datos).
     Nunca lanza: un fallo aquí tiene que dejar la app funcionando con
     su clasificador local, no romperla.
     """
-    k = clave()
-    if not k:
+    if anthropic is None:
+        return 503, {"error": "sin-sdk",
+                     "detalle": "Falta instalar el SDK: pip install anthropic"}
+    if not hay_credencial():
         return 503, {"error": "sin-clave",
-                     "detalle": "Falta ANTHROPIC_API_KEY en el entorno."}
-
-    datos = json.dumps(cuerpo).encode("utf-8")
-    peticion = urllib.request.Request(
-        API_URL,
-        data=datos,
-        method="POST",
-        headers={
-            "content-type": "application/json",
-            "x-api-key": k,
-            "anthropic-version": VERSION_API,
-        },
-    )
+                     "detalle": "No hay credencial. Pon ANTHROPIC_API_KEY o usa `ant auth login`."}
 
     try:
-        with urllib.request.urlopen(peticion, timeout=ESPERA) as respuesta:
-            return 200, json.loads(respuesta.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        detalle = ""
-        try:
-            detalle = e.read().decode("utf-8")[:400]
-        except Exception:
-            pass
-        print(f"  [api] HTTP {e.code}: {detalle}")
-        return e.code, {"error": "api", "estado": e.code, "detalle": detalle}
-    except Exception as e:  # red caída, DNS, timeout…
+        mensaje = cliente().messages.create(
+            model=cuerpo.get("model") or MODELO,
+            max_tokens=cuerpo.get("max_tokens") or 1000,
+            system=cuerpo.get("system") or anthropic.NOT_GIVEN,
+            messages=cuerpo.get("messages") or [],
+            # Un chat corto no necesita que el modelo piense mucho, y el
+            # esfuerzo es lo que más mueve el gasto dentro de un modelo.
+            output_config={"effort": "low"},
+        )
+        return 200, mensaje.to_dict()
+
+    except anthropic.AuthenticationError:
+        print("  [api] la credencial no es válida")
+        return 503, {"error": "clave-invalida", "detalle": "La credencial no sirve."}
+    except anthropic.RateLimitError:
+        print("  [api] límite de peticiones")
+        return 429, {"error": "muchas-peticiones"}
+    except anthropic.APIStatusError as e:
+        print(f"  [api] HTTP {e.status_code}: {str(e)[:300]}")
+        return 502, {"error": "api", "estado": e.status_code, "detalle": str(e)[:400]}
+    except anthropic.APIConnectionError as e:
+        print(f"  [api] sin conexión: {e}")
+        return 502, {"error": "red", "detalle": str(e)[:300]}
+    except Exception as e:                      # nada puede tumbar el servidor
         print(f"  [api] {type(e).__name__}: {e}")
-        return 502, {"error": "red", "detalle": str(e)}
+        return 502, {"error": "inesperado", "detalle": str(e)[:300]}
 
 
 class SinCache(SimpleHTTPRequestHandler):
@@ -140,11 +170,15 @@ def main():
     # que el navegador deja abierta (keep-alive) bloquea todo el servidor.
     servidor = ThreadingHTTPServer(("", puerto), SinCache)
     print(f"Calma en http://localhost:{puerto}  (sin cache)")
-    if clave():
+    if anthropic is None:
+        print("API de lenguaje: apagada (falta el SDK).")
+        print("  Para encenderla:  pip install anthropic")
+    elif hay_credencial():
         print(f"API de lenguaje: lista, modelo {MODELO}")
     else:
-        print("API de lenguaje: apagada (sin ANTHROPIC_API_KEY).")
-        print("  La app funciona igual, con su clasificador local.")
+        print("API de lenguaje: apagada (sin credencial).")
+        print("  Para encenderla:  ant auth login   (o pon ANTHROPIC_API_KEY)")
+    print("  Sin ella la app funciona igual, con su clasificador local.")
     print("Ctrl+C para parar")
     try:
         servidor.serve_forever()
